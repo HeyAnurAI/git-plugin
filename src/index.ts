@@ -125,7 +125,6 @@ type Phase =
   | { kind: "local" }
   | { kind: "holds" }
   | { kind: "inside"; top: string }
-  | { kind: "icloud" }
   | { kind: "syncing" }
   | { kind: "synced" }
   | { kind: "conflicts"; files: string[] }
@@ -165,7 +164,6 @@ export function activate(ctx: PluginContext): PluginInstance {
     origin = r.code === 0 ? r.stdout.trim() : null;
     return origin;
   };
-  const blockedByICloud = () => ctx.inICloud && !ctx.setting<boolean>("icloudOk");
   const conflicted = async () =>
     (await git("diff", "--name-only", "--diff-filter=U")).stdout.split("\n").filter(Boolean);
   /** Of git's unmerged files, those whose text still has conflict markers: the rest were resolved on the page. */
@@ -227,41 +225,35 @@ export function activate(ctx: PluginContext): PluginInstance {
       return;
     }
     const text =
-      phase.kind === "icloud"
-        ? "Paused in iCloud"
-        : phase.kind === "syncing"
-          ? "Syncing…"
-          : phase.kind === "conflicts"
-            ? `${String(phase.files.length)} to resolve`
-            : phase.kind === "failed"
-              ? "Sync failed"
-              : !origin
-                ? "Not on GitHub"
-                : lastSync !== null
-                  ? `Synced ${ago(lastSync)}`
-                  : "Ready to sync";
+      phase.kind === "syncing"
+        ? "Syncing…"
+        : phase.kind === "conflicts"
+          ? `${String(phase.files.length)} to resolve`
+          : phase.kind === "failed"
+            ? "Sync failed"
+            : !origin
+              ? "Not on GitHub"
+              : lastSync !== null
+                ? `Synced ${ago(lastSync)}`
+                : "Ready to sync";
     ctx.status({
       text,
       tone:
         phase.kind === "syncing"
           ? "busy"
-          : ["icloud", "conflicts", "failed"].includes(phase.kind)
+          : ["conflicts", "failed"].includes(phase.kind)
             ? "warn"
             : "ok",
       lines,
-      actions:
-        phase.kind === "icloud"
-          ? [{ id: "continueInICloud", label: "Continue anyway" }]
-          : origin
-            ? [{ id: "syncNow", label: "Sync now" }]
-            : [{ id: "createRepo", label: "Create private repo on GitHub" }],
+      actions: origin
+        ? [{ id: "syncNow", label: "Sync now" }]
+        : [{ id: "createRepo", label: "Create private repo on GitHub" }],
     });
   }
 
   /** Makes the folder a repo, on this Mac only, once it may. */
   async function ensureRepo(): Promise<boolean> {
     if (await isRepo()) return true;
-    if (blockedByICloud()) return false;
     // Never a repo inside a repo, nor over repos (spaces): Git syncs exactly the space.
     const top = await outerRepo();
     if (top) {
@@ -281,10 +273,6 @@ export function activate(ctx: PluginContext): PluginInstance {
 
   async function sync(): Promise<string> {
     if (syncing) return "A sync is already running.";
-    if (blockedByICloud()) {
-      await report({ kind: "icloud" });
-      return "This folder is in iCloud Drive, which can damage a git repo. Move it out, or choose Continue anyway.";
-    }
     if (!(await ensureRepo())) {
       if (phase.kind === "holds") return "This space holds repos, so Git won't make it one.";
       if (phase.kind === "inside") return `This space is inside the repo at ${phase.top}.`;
@@ -371,8 +359,6 @@ export function activate(ctx: PluginContext): PluginInstance {
   }
 
   async function createRepo(): Promise<string> {
-    if (blockedByICloud())
-      return "This folder is in iCloud Drive, which can damage a git repo. Move it out, or choose Continue anyway first.";
     if (!(await ensureRepo()))
       return phase.kind === "holds"
         ? "This space holds repos, so Git won't make it one: each repo syncs itself."
@@ -413,7 +399,6 @@ export function activate(ctx: PluginContext): PluginInstance {
     if (ctx.setting<boolean>("pushOnQuit") && origin) await sync();
   });
   void (async () => {
-    if (blockedByICloud()) return report({ kind: "icloud" });
     // On for a folder that isn't a repo: it becomes one, on this Mac only.
     if (!(await ensureRepo()) && stuck()) return;
     const url = await remote();
@@ -425,13 +410,6 @@ export function activate(ctx: PluginContext): PluginInstance {
     actions: {
       createRepo,
       syncNow: sync,
-      continueInICloud: async () => {
-        await ctx.setSetting("icloudOk", true);
-        await ensureRepo();
-        await remote();
-        await report({ kind: origin ? "synced" : "local" });
-        return "Git will work in this folder in iCloud Drive.";
-      },
     },
     settingsChanged: () => {
       schedule();
