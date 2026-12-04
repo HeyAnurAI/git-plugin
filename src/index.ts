@@ -3,8 +3,9 @@
  * sync, so a teammate who opens the same repo sees the same docs, threads and
  * decisions. It works through the person's own `git` and GitHub CLI (`gh`),
  * never a token of its own. Like Obsidian's Git plugin, a sync pulls, saves
- * what changed as one commit and pushes; a clash leaves Git's conflict
- * markers, which Anur's page already shows with Keep yours or theirs.
+ * what changed as one commit and pushes. Markdown merges by section (merge.ts),
+ * so teammates on different sections never clash; a real clash leaves Git's
+ * conflict markers, which Anur's page shows with Keep yours or theirs.
  */
 import type {
   OpenFrom,
@@ -13,8 +14,24 @@ import type {
   PluginInstance,
 } from "../../../packages/core/src/index.ts";
 
-import { readdir, readFile, realpath, stat, unlink } from "node:fs/promises";
+import { readdir, readFile, realpath, stat, unlink, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { runDriver } from "./driver.ts";
+
+// Run by git as the merge driver: `<Anur> <this file> anur-merge <base> <ours> <theirs>`.
+if (process.argv[2] === "anur-merge") process.exit(runDriver(process.argv.slice(3)));
+
+const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The command git runs to merge a Markdown file: this plugin, run by Anur as Node.
+ * With Anur or the plugin gone, git's own line merge, so a merge never fails for it.
+ */
+export function driverCommand(exec: string, file: string): string {
+  const [e, f] = [quote(exec), quote(file)];
+  return `if [ -x ${e} ] && [ -f ${f} ]; then ELECTRON_RUN_AS_NODE=1 ${e} ${f} anur-merge %O %A %B; else git merge-file -L yours -L base -L theirs %A %O %B; fi`;
+}
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const stamp = (d: Date) =>
@@ -173,6 +190,23 @@ export function activate(ctx: PluginContext): PluginInstance {
     const r = await git("grep", "-l", "-e", "^<<<<<<< ", "--", ...files);
     return r.stdout.split("\n").filter(Boolean);
   };
+  /** Anur's section merge for this repo's Markdown, in its own git settings: nothing in the files. */
+  async function useSectionMerge() {
+    await git("config", "--local", "merge.anur.name", "Anur: merge Markdown by section");
+    await git(
+      "config",
+      "--local",
+      "merge.anur.driver",
+      driverCommand(process.execPath, fileURLToPath(import.meta.url)),
+    );
+    const file = (await git("rev-parse", "--git-path", "info/attributes")).stdout.trim();
+    if (!file) return;
+    const at = path.resolve(ctx.folder, file);
+    const had = await readFile(at, "utf8").catch(() => "");
+    if (/^\*\.md\s+merge=anur\s*$/m.test(had)) return;
+    await mkdir(path.dirname(at), { recursive: true });
+    await writeFile(at, `${had}${had && !had.endsWith("\n") ? "\n" : ""}*.md merge=anur\n`);
+  }
   const waiting = async () =>
     (await git("status", "--porcelain")).stdout.split("\n").filter(Boolean).length;
 
@@ -253,7 +287,10 @@ export function activate(ctx: PluginContext): PluginInstance {
 
   /** Makes the folder a repo, on this Mac only, once it may. */
   async function ensureRepo(): Promise<boolean> {
-    if (await isRepo()) return true;
+    if (await isRepo()) {
+      await useSectionMerge();
+      return true;
+    }
     // Never a repo inside a repo, nor over repos (spaces): Git syncs exactly the space.
     const top = await outerRepo();
     if (top) {
@@ -266,6 +303,7 @@ export function activate(ctx: PluginContext): PluginInstance {
     }
     const init = await git("init", "-q", "-b", "main");
     if (init.code !== 0) return false;
+    await useSectionMerge();
     await git("add", "-A");
     await git(...who(), "commit", "-q", "--allow-empty", "-m", "Anur: first version");
     return true;
