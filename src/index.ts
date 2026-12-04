@@ -132,6 +132,42 @@ export async function healStaleLocks(
   return healed;
 }
 
+/** A file's conflicts settled as one side throughout, the rest of the merge kept. */
+export function keepSide(text: string, keep: "ours" | "theirs"): string {
+  const out: string[] = [];
+  let at: "outside" | "ours" | "base" | "theirs" = "outside";
+  for (const line of text.split(/(?<=\n)/)) {
+    if (at === "outside" && /^<{7}(\s|$)/.test(line)) at = "ours";
+    else if (at === "ours" && /^\|{7}(\s|$)/.test(line)) at = "base";
+    else if ((at === "ours" || at === "base") && /^={7}\s*$/.test(line)) at = "theirs";
+    else if (at === "theirs" && /^>{7}(\s|$)/.test(line)) at = "outside";
+    else if (at === "outside" || at === keep) out.push(line);
+  }
+  return out.join("");
+}
+
+/** Whether Obsidian's Git plugin is on in this folder: two syncers make twice the merges. */
+export async function obsidianGitOn(folder: string): Promise<boolean> {
+  const list = await readFile(
+    path.join(folder, ".obsidian", "community-plugins.json"),
+    "utf8",
+  ).catch(() => "");
+  return /"obsidian-git"/.test(list);
+}
+
+/** How long, in ms, since a changed file was last written; null when nothing changed. */
+export async function quietFor(folder: string, changed: string[], now = Date.now()) {
+  let newest = 0;
+  for (const f of changed) {
+    const m = await stat(path.join(folder, f)).then(
+      (s) => s.mtimeMs,
+      () => 0,
+    );
+    if (m > newest) newest = m;
+  }
+  return changed.length ? now - newest : null;
+}
+
 /** A remote's page on GitHub, from its URL. */
 export function webOf(remote: string): string | null {
   const m = /github\.com[:/](.+?)(\.git)?$/.exec(remote.trim());
@@ -161,6 +197,11 @@ export function activate(ctx: PluginContext): PluginInstance {
   let stopTimer: (() => void) | null = null;
   let phase: Phase = { kind: "local" };
   let origin: string | null = null;
+  /** After Undo this pull, nothing syncs by itself until Sync now. */
+  let paused = false;
+  let lastCheck = 0;
+  let lastTry = 0;
+  let twoSyncers = false;
   /** The space can't be a repo of its own: it holds repos, or sits inside one. */
   const stuck = (): boolean => ["holds", "inside"].includes(phase.kind);
 
@@ -207,8 +248,12 @@ export function activate(ctx: PluginContext): PluginInstance {
     await mkdir(path.dirname(at), { recursive: true });
     await writeFile(at, `${had}${had && !had.endsWith("\n") ? "\n" : ""}*.md merge=anur\n`);
   }
-  const waiting = async () =>
-    (await git("status", "--porcelain")).stdout.split("\n").filter(Boolean).length;
+  const changedFiles = async () =>
+    (await git("status", "--porcelain", "-z")).stdout
+      .split("\0")
+      .filter(Boolean)
+      .map((l) => l.slice(3));
+  const waiting = async () => (await changedFiles()).length;
 
   /** The status bar's item and the panel a click opens. */
   async function report(next?: Phase) {
@@ -231,11 +276,22 @@ export function activate(ctx: PluginContext): PluginInstance {
         label: "Waiting",
         value: `${String(changes)} change${changes === 1 ? "" : "s"}`,
       });
-    const minutes = Number(ctx.setting<string>("syncMinutes"));
+    const every = ctx.setting<string>("syncMinutes");
     lines.push({
       label: "Syncs",
-      value: minutes > 0 ? `every ${String(minutes)} min` : "when you choose",
+      value: paused
+        ? "paused after Undo this pull: Sync now starts again"
+        : every === "auto"
+          ? "when you pause, and checks each minute"
+          : Number(every) > 0
+            ? `every ${every} min, when you pause`
+            : "when you choose",
     });
+    if (twoSyncers)
+      lines.push({
+        label: "Also syncing",
+        value: "Obsidian Git is on here too: two syncers make twice the merges. Turn one off.",
+      });
     if (phase.kind === "conflicts")
       lines.push({ label: "To resolve", value: phase.files.join(", ") });
     if (phase.kind === "failed") lines.push({ label: "Last try", value: phase.why });
@@ -279,9 +335,19 @@ export function activate(ctx: PluginContext): PluginInstance {
             ? "warn"
             : "ok",
       lines,
-      actions: origin
-        ? [{ id: "syncNow", label: "Sync now" }]
-        : [{ id: "createRepo", label: "Create private repo on GitHub" }],
+      actions:
+        phase.kind === "conflicts"
+          ? [
+              { id: "keepMine", label: "Keep all mine" },
+              { id: "keepTheirs", label: "Keep all theirs" },
+              { id: "undoPull", label: "Undo this pull" },
+            ]
+          : origin
+            ? [
+                { id: "syncNow", label: "Sync now" },
+                { id: "pullNow", label: "Pull now" },
+              ]
+            : [{ id: "createRepo", label: "Create private repo on GitHub" }],
     });
   }
 
@@ -309,8 +375,10 @@ export function activate(ctx: PluginContext): PluginInstance {
     return true;
   }
 
-  async function sync(): Promise<string> {
+  /** Saves what changed, takes teammates' changes and, unless only pulling, sends yours. */
+  async function sync({ push = true }: { push?: boolean } = {}): Promise<string> {
     if (syncing) return "A sync is already running.";
+    lastTry = Date.now();
     if (!(await ensureRepo())) {
       if (phase.kind === "holds") return "This space holds repos, so Git won't make it one.";
       if (phase.kind === "inside") return `This space is inside the repo at ${phase.top}.`;
@@ -380,6 +448,11 @@ export function activate(ctx: PluginContext): PluginInstance {
         }
       }
       if ((await git("rev-parse", "HEAD")).stdout.trim() !== before) ctx.filesChanged();
+      lastCheck = Date.now();
+      if (!push) {
+        await report({ kind: "synced" });
+        return "Pulled from GitHub.";
+      }
       const pushed = await git("push", "-q", "-u", "origin", "HEAD");
       if (pushed.code !== 0) {
         await report({
@@ -424,12 +497,63 @@ export function activate(ctx: PluginContext): PluginInstance {
     return `Created the private repo ${name} on GitHub and pushed this folder.`;
   }
 
+  /**
+   * What syncs by itself: only once the person has paused (no file written for 20 s), so a
+   * half-typed name is never committed and a pull never lands mid-word. On "auto", changes
+   * go 30 s after the pause and teammates' are checked each minute; on N minutes, every N.
+   */
+  async function tick() {
+    if (syncing || paused || !origin || phase.kind === "conflicts") return;
+    const every = ctx.setting<string>("syncMinutes");
+    const quiet = await quietFor(ctx.folder, await changedFiles());
+    if (quiet !== null && quiet < 20_000) return;
+    const now = Date.now();
+    if (every !== "auto") {
+      const minutes = Number(every);
+      if (minutes > 0 && now - lastTry >= minutes * 60_000) await sync();
+      return;
+    }
+    if (quiet !== null && quiet >= 30_000) {
+      await sync();
+      return;
+    }
+    if (now - lastCheck < 60_000) return;
+    lastCheck = now;
+    const branch = (await git("rev-parse", "--abbrev-ref", "HEAD")).stdout.trim() || "main";
+    if ((await git("fetch", "-q", "origin")).code !== 0) return;
+    const behind = Number(
+      (await git("rev-list", "--count", `HEAD..origin/${branch}`)).stdout.trim(),
+    );
+    if (behind > 0) await sync();
+  }
   const schedule = () => {
     stopTimer?.();
     stopTimer = null;
-    const minutes = Number(ctx.setting<string>("syncMinutes"));
-    if (minutes > 0) stopTimer = ctx.every(minutes * 60_000, () => sync().then(() => undefined));
+    const every = ctx.setting<string>("syncMinutes");
+    if (every === "auto" || Number(every) > 0) stopTimer = ctx.every(15_000, tick);
   };
+
+  /** Every conflict settled as one side, the rest of the merge kept; then the merge finishes and syncs. */
+  async function keepAll(keep: "ours" | "theirs"): Promise<string> {
+    const files = await unresolved();
+    for (const f of files) {
+      const at = path.join(ctx.folder, f);
+      await writeFile(at, keepSide(await readFile(at, "utf8"), keep));
+    }
+    ctx.filesChanged();
+    paused = false;
+    return sync();
+  }
+
+  /** Back to before the pull that clashed; nothing syncs by itself until Sync now. */
+  async function undoPull(): Promise<string> {
+    const r = await git("merge", "--abort");
+    if (r.code !== 0) return r.stderr.trim() || "There's no pull to undo.";
+    ctx.filesChanged();
+    paused = true;
+    await report({ kind: "synced" });
+    return "Back to before that pull. Your changes are kept; Sync now when you're ready to try again.";
+  }
   schedule();
   // The item's "2m ago" stays fresh.
   ctx.every(60_000, () => report());
@@ -437,6 +561,12 @@ export function activate(ctx: PluginContext): PluginInstance {
     if (ctx.setting<boolean>("pushOnQuit") && origin) await sync();
   });
   void (async () => {
+    twoSyncers = await obsidianGitOn(ctx.folder);
+    if (twoSyncers)
+      ctx.notify(
+        "Obsidian Git also syncs this folder. Two syncers make twice the merges: turn one off.",
+        "warn",
+      );
     // On for a folder that isn't a repo: it becomes one, on this Mac only.
     if (!(await ensureRepo()) && stuck()) return;
     const url = await remote();
@@ -447,7 +577,14 @@ export function activate(ctx: PluginContext): PluginInstance {
   return {
     actions: {
       createRepo,
-      syncNow: sync,
+      syncNow: () => {
+        paused = false;
+        return sync();
+      },
+      pullNow: () => sync({ push: false }),
+      keepMine: () => keepAll("ours"),
+      keepTheirs: () => keepAll("theirs"),
+      undoPull,
     },
     settingsChanged: () => {
       schedule();
