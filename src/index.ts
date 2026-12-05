@@ -521,10 +521,18 @@ export function activate(ctx: PluginContext): PluginInstance {
     lastCheck = now;
     const branch = (await git("rev-parse", "--abbrev-ref", "HEAD")).stdout.trim() || "main";
     if ((await git("fetch", "-q", "origin")).code !== 0) return;
-    const behind = Number(
-      (await git("rev-list", "--count", `HEAD..origin/${branch}`)).stdout.trim(),
-    );
+    const count = async (range: string) =>
+      Number((await git("rev-list", "--count", range)).stdout.trim());
+    const [behind, ahead] = await Promise.all([
+      count(`HEAD..origin/${branch}`),
+      count(`origin/${branch}..HEAD`),
+    ]);
     if (behind > 0) await sync();
+    // Nothing to take and nothing to send: this folder matches GitHub as of now.
+    else if (ahead === 0 && quiet === null) {
+      lastSync = now;
+      await report();
+    }
   }
   const schedule = () => {
     stopTimer?.();
