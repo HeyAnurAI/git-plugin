@@ -527,7 +527,8 @@ export function activate(ctx: PluginContext): PluginInstance {
       count(`HEAD..origin/${branch}`),
       count(`origin/${branch}..HEAD`),
     ]);
-    if (behind > 0) await sync();
+    // Teammates' changes to take, or commits made outside Anur, as by an agent's `git commit`, to send.
+    if (behind > 0 || ahead > 0) await sync();
     // Nothing to take and nothing to send: this folder matches GitHub as of now.
     else if (ahead === 0 && quiet === null) {
       lastSync = now;
