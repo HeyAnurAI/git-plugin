@@ -146,6 +146,33 @@ export function keepSide(text: string, keep: "ours" | "theirs"): string {
   return out.join("");
 }
 
+/**
+ * A log's conflicts settled by keeping both sides' lines, each once. `.anur/`'s
+ * logs only grow and their readers order lines themselves, so both is always right.
+ */
+export function keepBoth(text: string): string {
+  const out: string[] = [];
+  let at: "outside" | "ours" | "base" | "theirs" = "outside";
+  let seen = new Set<string>();
+  for (const line of text.split(/(?<=\n)/)) {
+    if (at === "outside" && /^<{7}(\s|$)/.test(line)) {
+      at = "ours";
+      seen = new Set();
+    } else if (at === "ours" && /^\|{7}(\s|$)/.test(line)) at = "base";
+    else if ((at === "ours" || at === "base") && /^={7}\s*$/.test(line)) at = "theirs";
+    else if (at === "theirs" && /^>{7}(\s|$)/.test(line)) at = "outside";
+    else if (at === "outside") out.push(line);
+    else if (at !== "base" && !seen.has(line.trimEnd())) {
+      seen.add(line.trimEnd());
+      out.push(line.endsWith("\n") ? line : `${line}\n`);
+    }
+  }
+  return out.join("");
+}
+
+/** Whether a path in the repo is inside an `.anur/` folder: Anur's own files, never a person's to merge. */
+export const inAnur = (file: string): boolean => /(^|\/)\.anur\//.test(file);
+
 /** Whether Obsidian's Git plugin is on in this folder: two syncers make twice the merges. */
 export async function obsidianGitOn(folder: string): Promise<boolean> {
   const list = await readFile(
@@ -231,6 +258,41 @@ export function activate(ctx: PluginContext): PluginInstance {
     const r = await git("grep", "-l", "-e", "^<<<<<<< ", "--", ...files);
     return r.stdout.split("\n").filter(Boolean);
   };
+  /**
+   * A merge's conflicts inside `.anur/`, settled without asking: nobody can tell which
+   * side of a file named by IDs to keep, and keeping one side of a log loses the other's
+   * lines. A log keeps both sides' lines; any other file keeps this Mac's; a file one side
+   * deleted and the other changed is kept. What it returns is what is still unmerged elsewhere.
+   */
+  async function settleAnur(): Promise<string[]> {
+    const listed = await git("-c", "core.quotePath=false", "ls-files", "-u");
+    // Each unmerged path with the sides git has of it: 1 the base, 2 ours, 3 theirs.
+    const sides = new Map<string, Set<string>>();
+    for (const row of listed.stdout.split("\n")) {
+      const m = /^\d+ [0-9a-f]+ ([123])\t(.+)$/.exec(row);
+      if (!m?.[1] || !m[2]) continue;
+      sides.set(m[2], (sides.get(m[2]) ?? new Set()).add(m[1]));
+    }
+    for (const [file, has] of sides) {
+      if (!inAnur(file)) continue;
+      const at = path.join(ctx.folder, file);
+      if (has.has("2") && has.has("3")) {
+        // Changed on both sides: the text has git's markers.
+        const text = await readFile(at, "utf8").catch(() => null);
+        if (text !== null)
+          await writeFile(at, file.endsWith(".jsonl") ? keepBoth(text) : keepSide(text, "ours"));
+        await git("add", "--", file);
+      } else if (has.has("3")) {
+        // Deleted here, changed there: theirs is kept.
+        await git("checkout", "--theirs", "--", file);
+        await git("add", "--", file);
+      } else if (has.has("2")) {
+        // Changed here, deleted there: ours is kept.
+        await git("add", "--", file);
+      } else await git("rm", "-q", "--cached", "--ignore-unmatch", "--", file);
+    }
+    return conflicted();
+  }
   /** Anur's section merge for this repo's Markdown, in its own git settings: nothing in the files. */
   async function useSectionMerge() {
     await git("config", "--local", "merge.anur.name", "Anur: merge Markdown by section");
@@ -397,6 +459,7 @@ export function activate(ctx: PluginContext): PluginInstance {
       // A merge left half-done: finish it once no markers are left.
       const merging = (await git("rev-parse", "-q", "--verify", "MERGE_HEAD")).code === 0;
       if (merging) {
+        await settleAnur();
         const open = await unresolved();
         if (open.length) {
           await report({ kind: "conflicts", files: open });
@@ -434,17 +497,25 @@ export function activate(ctx: PluginContext): PluginInstance {
       if (theirs) {
         const merged = await git(...who(), "merge", "--no-edit", "-q", `origin/${branch}`);
         if (merged.code !== 0) {
-          const open = await conflicted();
+          // Anur's own files never wait on a person: only what clashed in their docs does.
+          const open = await settleAnur();
           ctx.filesChanged();
           if (open.length) {
             await report({ kind: "conflicts", files: open });
             return `A teammate changed the same lines in ${open.join(", ")}. Keep a side in each, then sync again.`;
           }
-          await report({
-            kind: "failed",
-            why: merged.stderr.trim().split("\n")[0] ?? "the pull failed",
-          });
-          return merged.stderr.trim() || "The pull didn't go through.";
+          // Only `.anur/` clashed, and that is settled: the merge finishes here.
+          const midMerge = (await git("rev-parse", "-q", "--verify", "MERGE_HEAD")).code === 0;
+          const finished = midMerge
+            ? await git(...who(), "commit", "--no-edit", "-q")
+            : { code: 1, stderr: merged.stderr };
+          if (finished.code !== 0) {
+            await report({
+              kind: "failed",
+              why: (finished.stderr || merged.stderr).trim().split("\n")[0] ?? "the pull failed",
+            });
+            return (finished.stderr || merged.stderr).trim() || "The pull didn't go through.";
+          }
         }
       }
       if ((await git("rev-parse", "HEAD")).stdout.trim() !== before) ctx.filesChanged();
