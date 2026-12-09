@@ -574,9 +574,22 @@ export function activate(ctx: PluginContext): PluginInstance {
    * go 30 s after the pause and teammates' are checked each minute; on N minutes, every N.
    */
   async function tick() {
-    if (syncing || paused || !origin || phase.kind === "conflicts") return;
-    const every = ctx.setting<string>("syncMinutes");
+    if (syncing || paused || !origin) return;
     const quiet = await quietFor(ctx.folder, await changedFiles());
+    // A clash waits only while a file still has markers. Once the last is gone, kept on the
+    // page or settled outside Anur (an agent's `git commit`, another syncer), the next sync
+    // finishes the merge: the notice never outlives the clash.
+    if (phase.kind === "conflicts") {
+      const open = await unresolved();
+      if (open.length) {
+        if (open.join("\n") !== phase.files.join("\n"))
+          await report({ kind: "conflicts", files: open });
+        return;
+      }
+      if (quiet === null || quiet >= 20_000) await sync();
+      return;
+    }
+    const every = ctx.setting<string>("syncMinutes");
     if (quiet !== null && quiet < 20_000) return;
     const now = Date.now();
     if (every !== "auto") {
