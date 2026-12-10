@@ -207,6 +207,7 @@ type Phase =
   | { kind: "inside"; top: string }
   | { kind: "syncing" }
   | { kind: "synced" }
+  /** Files still with markers; none left means settled, the merge finishing at the next quiet sync. */
   | { kind: "conflicts"; files: string[] }
   | { kind: "failed"; why: string };
 
@@ -229,6 +230,9 @@ export function activate(ctx: PluginContext): PluginInstance {
   let lastCheck = 0;
   let lastTry = 0;
   let twoSyncers = false;
+  /** The phase as it is after an await: report() may have changed it meanwhile. */
+  const phaseNow = (): Phase => phase;
+  const syncingNow = (): boolean => syncing;
   /** The space can't be a repo of its own: it holds repos, or sits inside one. */
   const stuck = (): boolean => ["holds", "inside"].includes(phase.kind);
 
@@ -354,7 +358,7 @@ export function activate(ctx: PluginContext): PluginInstance {
         label: "Also syncing",
         value: "Obsidian Git is on here too: two syncers make twice the merges. Turn one off.",
       });
-    if (phase.kind === "conflicts")
+    if (phase.kind === "conflicts" && phase.files.length)
       lines.push({ label: "To resolve", value: phase.files.join(", ") });
     if (phase.kind === "failed") lines.push({ label: "Last try", value: phase.why });
     if (phase.kind === "holds" || phase.kind === "inside") {
@@ -380,7 +384,9 @@ export function activate(ctx: PluginContext): PluginInstance {
       phase.kind === "syncing"
         ? "Syncing…"
         : phase.kind === "conflicts"
-          ? `${String(phase.files.length)} to resolve`
+          ? phase.files.length
+            ? `${String(phase.files.length)} to resolve`
+            : "Resolved · syncs when you pause"
           : phase.kind === "failed"
             ? "Sync failed"
             : !origin
@@ -393,12 +399,12 @@ export function activate(ctx: PluginContext): PluginInstance {
       tone:
         phase.kind === "syncing"
           ? "busy"
-          : ["conflicts", "failed"].includes(phase.kind)
+          : (phase.kind === "conflicts" && phase.files.length) || phase.kind === "failed"
             ? "warn"
             : "ok",
       lines,
       actions:
-        phase.kind === "conflicts"
+        phase.kind === "conflicts" && phase.files.length
           ? [
               { id: "keepMine", label: "Keep all mine" },
               { id: "keepTheirs", label: "Keep all theirs" },
@@ -580,12 +586,9 @@ export function activate(ctx: PluginContext): PluginInstance {
     // page or settled outside Anur (an agent's `git commit`, another syncer), the next sync
     // finishes the merge: the notice never outlives the clash.
     if (phase.kind === "conflicts") {
-      const open = await unresolved();
-      if (open.length) {
-        if (open.join("\n") !== phase.files.join("\n"))
-          await report({ kind: "conflicts", files: open });
-        return;
-      }
+      await settled();
+      const now = phaseNow();
+      if (now.kind !== "conflicts" || now.files.length) return;
       if (quiet === null || quiet >= 20_000) await sync();
       return;
     }
@@ -619,6 +622,15 @@ export function activate(ctx: PluginContext): PluginInstance {
       await report();
     }
   }
+  /** Which files still have markers, said at once: the last choice made shows as Resolved. */
+  async function settled() {
+    if (phase.kind !== "conflicts" || syncing) return;
+    const open = await unresolved();
+    // A sync may have started or finished while git answered.
+    const now = phaseNow();
+    if (now.kind !== "conflicts" || syncingNow()) return;
+    if (open.join("\n") !== now.files.join("\n")) await report({ kind: "conflicts", files: open });
+  }
   const schedule = () => {
     stopTimer?.();
     stopTimer = null;
@@ -648,6 +660,8 @@ export function activate(ctx: PluginContext): PluginInstance {
     return "Back to before that pull. Your changes are kept; Sync now when you're ready to try again.";
   }
   schedule();
+  // While a conflict is open, a choice on the page shows within 2 s, not at the next 15 s tick.
+  ctx.every(2_000, settled);
   // The item's "2m ago" stays fresh.
   ctx.every(60_000, () => report());
   ctx.onQuit(async () => {
