@@ -7,12 +7,7 @@
  * so teammates on different sections never clash; a real clash leaves Git's
  * conflict markers, which Anur's page shows with Keep yours or theirs.
  */
-import type {
-  OpenFrom,
-  OpenFromItem,
-  PluginContext,
-  PluginInstance,
-} from "@anur/plugin-api";
+import type { OpenFrom, OpenFromItem, PluginContext, PluginInstance } from "@anur/plugin-api";
 
 import { readdir, readFile, realpath, stat, unlink, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
