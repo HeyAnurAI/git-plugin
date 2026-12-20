@@ -12,7 +12,7 @@ import type {
   OpenFromItem,
   PluginContext,
   PluginInstance,
-} from "../../../packages/core/src/index.ts";
+} from "@anur/plugin-api";
 
 import { readdir, readFile, realpath, stat, unlink, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
