@@ -23,7 +23,7 @@ import {
   repoName,
   webOf,
 } from "../src/index.ts";
-import { runWith } from "./run.ts";
+import { runWith } from "@anur/plugin-tools/test";
 
 const temp = (p: string) => mkdtempSync(path.join(tmpdir(), p));
 const git = (cwd: string, ...args: string[]) =>
@@ -68,6 +68,7 @@ function open(folder: string, name: string, values: Record<string, string | bool
     },
     secret: { get: () => Promise.resolve(null), set: () => Promise.resolve() },
     openExternal: () => Promise.resolve(),
+    trash: () => Promise.resolve(),
   };
   const plugin: PluginInstance = activate(ctx);
   const act = (a: string) => plugin.actions?.[a]?.() ?? Promise.resolve("no action");
@@ -640,6 +641,7 @@ describe("the Git plugin", () => {
       filesChanged: () => undefined,
       secret: { get: () => Promise.resolve(null), set: () => Promise.resolve() },
       openExternal: () => Promise.resolve(),
+      trash: () => Promise.resolve(),
     });
     await settle();
     expect(existsSync(path.join(folder, ".git"))).toBe(true);
