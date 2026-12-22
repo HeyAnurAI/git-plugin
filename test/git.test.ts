@@ -19,6 +19,7 @@ import {
   keepSide,
   message,
   obsidianGitOn,
+  openFrom,
   quietFor,
   repoName,
   webOf,
@@ -84,6 +85,23 @@ async function until(ok: () => boolean) {
   for (let waited = 0; !ok() && waited < 15_000; waited += 100)
     await new Promise((r) => setTimeout(r, 100));
 }
+
+describe("Open from GitHub", () => {
+  /** A PATH with only what's put in it: nothing, or a `gh` that fails as when signed out. */
+  const listWith = (bin: string) => openFrom.list(runWith(() => Promise.resolve(bin)));
+
+  it("says to install gh when it isn't on this computer", async () => {
+    await expect(listWith(temp("no-gh-"))).rejects.toThrow(/Install GitHub's command line tool/);
+  });
+
+  it("says to sign in when gh is there and signed out", async () => {
+    const bin = temp("gh-out-");
+    writeFileSync(path.join(bin, "gh"), "#!/bin/sh\necho 'run: gh auth login' >&2\nexit 4\n", {
+      mode: 0o755,
+    });
+    await expect(listWith(bin)).rejects.toThrow(/^Sign in to GitHub first/);
+  });
+});
 
 describe("the Git plugin", () => {
   it("names a repo and a commit as a person reads them", () => {
