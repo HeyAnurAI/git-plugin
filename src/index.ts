@@ -552,8 +552,7 @@ export function activate(ctx: PluginContext): PluginInstance {
     if (already) return `This folder is already on GitHub: ${webOf(already) ?? already}`;
     // Only now GitHub: a space that can't be a repo never sends anyone to sign in.
     const signedIn = await ctx.run("gh", ["auth", "status"]);
-    if (signedIn.code !== 0)
-      return "Sign in to GitHub first: in Terminal, run `gh auth login`, then try again.";
+    if (signedIn.code !== 0) return ghNeeds(signedIn);
     await git("add", "-A");
     await git(...who(), "commit", "-q", "--allow-empty", "-m", "Anur: first version");
     const name = repoName(ctx.folder);
@@ -699,6 +698,13 @@ export function activate(ctx: PluginContext): PluginInstance {
   };
 }
 
+/** What to do when `gh` fails its first call: install it when it isn't there, else sign in. */
+export function ghNeeds(r: { stderr: string }): string {
+  return /\bspawn gh\b.*\bENOENT\b/.test(r.stderr)
+    ? "Install GitHub's command line tool first, from https://cli.github.com. Then, in Terminal, run `gh auth login` and try again."
+    : "Sign in to GitHub first: in Terminal, run `gh auth login`, then try again.";
+}
+
 /** Open from GitHub: your repos and ones shared with you, cloned into a new folder. */
 export const openFrom: OpenFrom = {
   async list(run) {
@@ -720,8 +726,7 @@ export const openFrom: OpenFrom = {
       "--json",
       "nameWithOwner,isPrivate,updatedAt",
     ]);
-    if (mine.code !== 0)
-      throw new Error("Sign in to GitHub first: in Terminal, run `gh auth login`, then try again.");
+    if (mine.code !== 0) throw new Error(ghNeeds(mine));
     for (const r of JSON.parse(mine.stdout || "[]") as {
       nameWithOwner: string;
       isPrivate: boolean;
